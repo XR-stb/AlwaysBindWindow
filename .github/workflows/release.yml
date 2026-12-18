@@ -1,12 +1,14 @@
 name: Build & Release
 
 on:
+  pull_request:
   push:
+    branches: ['**']
     tags:
       - 'v*'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build:
@@ -15,36 +17,16 @@ jobs:
       matrix:
         include:
           # Windows x64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
+          - target: x86_64-pc-windows-msvc
             artifact_name: always-bind-window.exe
             asset_name: AlwaysBindWindow-windows-x64.exe
 
           # Windows ARM64
-          - os: windows-latest
-            target: aarch64-pc-windows-msvc
+          - target: aarch64-pc-windows-msvc
             artifact_name: always-bind-window.exe
             asset_name: AlwaysBindWindow-windows-arm64.exe
 
-          # macOS x64 (Intel) — cross-compile on arm64 runner
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            artifact_name: always-bind-window
-            asset_name: AlwaysBindWindow-macos-x64
-
-          # macOS ARM64 (Apple Silicon)
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            artifact_name: always-bind-window
-            asset_name: AlwaysBindWindow-macos-arm64
-
-          # Linux x64
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            artifact_name: always-bind-window
-            asset_name: AlwaysBindWindow-linux-x64
-
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-latest
 
     steps:
       - uses: actions/checkout@v4
@@ -54,45 +36,76 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install Linux dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
-
       - name: Build
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Prepare artifact (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          cp target/${{ matrix.target }}/release/${{ matrix.artifact_name }} ${{ matrix.asset_name }}
-          chmod +x ${{ matrix.asset_name }}
-
-      - name: Prepare artifact (Windows)
-        if: runner.os == 'Windows'
-        run: |
-          copy target\${{ matrix.target }}\release\${{ matrix.artifact_name }} ${{ matrix.asset_name }}
+      - name: Prepare executable
+        run: Copy-Item target/${{ matrix.target }}/release/${{ matrix.artifact_name }} ${{ matrix.asset_name }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.asset_name }}
           path: ${{ matrix.asset_name }}
+          if-no-files-found: error
 
-  release:
+  preview:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: preview-main
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
 
+      - name: Update rolling Windows prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Older builds may finish after a more recent push.
+          if [[ "$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)" != "$GITHUB_SHA" ]]; then
+            echo "Skipping superseded build $GITHUB_SHA"
+            exit 0
+          fi
+
+          files=(artifacts/AlwaysBindWindow-windows-{x64,arm64}.exe)
+          for file in "${files[@]}"; do test -s "$file"; done
+          title="Windows preview 路 ${GITHUB_SHA:0:7}"
+          {
+            echo "Built from [${GITHUB_SHA:0:7}]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA) on main."
+            echo
+            echo "### Commits"
+            jq -r 'if (.commits | length) > 0 then .commits else [.head_commit] end
+              | .[] | (.message | split("\n")[0]) as $subject
+              | "- [\(.id[0:7])](\(.url)) \($subject)"' "$GITHUB_EVENT_PATH"
+          } > notes.md
+
+          if gh release view preview >/dev/null 2>&1; then
+            gh release upload preview "${files[@]}" --clobber
+            gh api --method PATCH "repos/$GH_REPO/git/refs/tags/preview" -f sha="$GITHUB_SHA" -F force=true
+            gh release edit preview --prerelease --title "$title" --notes-file notes.md
+          else
+            gh release create preview --target "$GITHUB_SHA" --prerelease --title "$title" --notes-file notes.md "${files[@]}"
+          fi
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    needs: build
+    runs-on: windows-latest
+    steps:
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
-
-      - name: List artifacts
-        run: find artifacts -type f | head -20
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -106,13 +119,10 @@ jobs:
             |----------|-------------|------|
             | Windows | x64 | `AlwaysBindWindow-windows-x64.exe` |
             | Windows | ARM64 | `AlwaysBindWindow-windows-arm64.exe` |
-            | macOS | Intel (x64) | `AlwaysBindWindow-macos-x64` |
-            | macOS | Apple Silicon (ARM64) | `AlwaysBindWindow-macos-arm64` |
-            | Linux | x64 | `AlwaysBindWindow-linux-x64` |
 
             ### Quick Start
-            1. Download the file for your platform
-            2. Run it (on macOS/Linux: `chmod +x` first)
+            1. Download the file for your Windows architecture
+            2. Run the executable
             3. Press `Ctrl+Alt+G` to lasso-bind windows
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
