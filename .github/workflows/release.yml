@@ -77,7 +77,7 @@ jobs:
 
           files=(artifacts/AlwaysBindWindow-windows-{x64,arm64}.exe)
           for file in "${files[@]}"; do test -s "$file"; done
-          title="Windows preview 路 ${GITHUB_SHA:0:7}"
+          title="Windows preview - ${GITHUB_SHA:0:7}"
           {
             echo "Built from [${GITHUB_SHA:0:7}]($GITHUB_SERVER_URL/$GH_REPO/commit/$GITHUB_SHA) on main."
             echo
